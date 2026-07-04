@@ -9902,10 +9902,13 @@ impl DatabasePool {
     // Parse embedded Podlove Simple Chapters (<psc:chapters>/<psc:chapter>) from RSS feed
     // content. Returns the chapters as a JSON array using the same shape as fetch_chapters_data()
     // so the frontend Chapter struct can deserialize it without changes.
+    //
+    // Chapters are collected speculatively for each item regardless of element order, because
+    // real-world feeds (e.g. Podigee) place <psc:chapters> before <enclosure>.
     fn parse_podlove_chapters(&self, feed_content: &str, episode_url: &str) -> AppResult<Option<serde_json::Value>> {
         let lines: Vec<&str> = feed_content.lines().collect();
         let mut in_item = false;
-        let mut found_episode = false;
+        let mut item_enclosure_url = String::new();
         let mut in_psc_chapters = false;
         let mut chapters: Vec<serde_json::Value> = Vec::new();
 
@@ -9914,20 +9917,26 @@ impl DatabasePool {
 
             if trimmed.starts_with("<item>") || trimmed.starts_with("<item ") {
                 in_item = true;
-                found_episode = false;
+                item_enclosure_url.clear();
                 in_psc_chapters = false;
                 chapters.clear();
             } else if trimmed.starts_with("</item>") {
-                if found_episode {
-                    break;
+                if item_enclosure_url == episode_url {
+                    break; // found our episode — chapters is populated
                 }
                 in_item = false;
-                found_episode = false;
+                item_enclosure_url.clear();
                 in_psc_chapters = false;
                 chapters.clear();
-            } else if in_item && trimmed.contains("<enclosure") && trimmed.contains(&format!("url=\"{}\"", episode_url)) {
-                found_episode = true;
-            } else if in_item && found_episode {
+            } else if in_item && trimmed.contains("<enclosure") {
+                // Record this item's enclosure URL for matching at </item>
+                if let Some(start) = trimmed.find("url=\"") {
+                    let rest = &trimmed[start + 5..];
+                    if let Some(end) = rest.find('"') {
+                        item_enclosure_url = rest[..end].to_string();
+                    }
+                }
+            } else if in_item {
                 // Detect <psc:chapters> opening (exclude close tags, podcast:chapters, and the
                 // external-URL form of Podlove which carries a url attribute)
                 if !in_psc_chapters
@@ -9937,9 +9946,7 @@ impl DatabasePool {
                     && !trimmed.contains("podcast:chapters")
                 {
                     // Self-closing empty block: <psc:chapters/> or <psc:chapters version="1.2"/>
-                    if trimmed.ends_with("/>") {
-                        // No chapters inside; leave in_psc_chapters false
-                    } else {
+                    if !trimmed.ends_with("/>") {
                         in_psc_chapters = true;
                     }
                 } else if in_psc_chapters && (trimmed.contains("</psc:chapters>") || (trimmed.contains("</") && trimmed.contains(":chapters>"))) {
@@ -29789,20 +29796,31 @@ mod podlove_chapter_tests {
         assert_eq!(npt(""), None);
     }
 
-    // Helper that builds a minimal RSS feed string with two items.
-    fn make_feed(target_enclosure: &str, other_enclosure: &str) -> String {
-        format!(
-            r#"<?xml version="1.0"?>
-<rss version="2.0" xmlns:psc="http://podlove.org/simple-chapters">
-  <channel>
-    <item>
+    // Helper that builds a minimal RSS feed with two items.
+    // chapters_before_enclosure controls element order to match real-world feed variants.
+    fn make_feed(target_enclosure: &str, other_enclosure: &str, chapters_before_enclosure: bool) -> String {
+        let (target_item, other_item) = if chapters_before_enclosure {
+            (
+                format!(r#"    <item>
+      <title>Target Episode</title>
+      <psc:chapters version="1.2">
+        <psc:chapter start="0" title="Intro"/>
+        <psc:chapter start="3:07" title="Main Topic" href="https://example.org/" image="https://example.org/art.jpg"/>
+        <psc:chapter start="01:00:00" title="Outro"/>
+      </psc:chapters>
+      <enclosure url="{target}" type="audio/mpeg" length="1"/>
+    </item>"#, target = target_enclosure),
+                format!(r#"    <item>
       <title>Other Episode</title>
-      <enclosure url="{other}" type="audio/mpeg" length="1"/>
       <psc:chapters version="1.2">
         <psc:chapter start="0" title="Decoy" href="https://decoy.example/" image="https://decoy.example/img.jpg"/>
       </psc:chapters>
-    </item>
-    <item>
+      <enclosure url="{other}" type="audio/mpeg" length="1"/>
+    </item>"#, other = other_enclosure),
+            )
+        } else {
+            (
+                format!(r#"    <item>
       <title>Target Episode</title>
       <enclosure url="{target}" type="audio/mpeg" length="1"/>
       <psc:chapters version="1.2">
@@ -29810,11 +29828,20 @@ mod podlove_chapter_tests {
         <psc:chapter start="3:07" title="Main Topic" href="https://example.org/" image="https://example.org/art.jpg"/>
         <psc:chapter start="01:00:00" title="Outro"/>
       </psc:chapters>
-    </item>
-  </channel>
-</rss>"#,
-            target = target_enclosure,
-            other = other_enclosure,
+    </item>"#, target = target_enclosure),
+                format!(r#"    <item>
+      <title>Other Episode</title>
+      <enclosure url="{other}" type="audio/mpeg" length="1"/>
+      <psc:chapters version="1.2">
+        <psc:chapter start="0" title="Decoy" href="https://decoy.example/" image="https://decoy.example/img.jpg"/>
+      </psc:chapters>
+    </item>"#, other = other_enclosure),
+            )
+        };
+        format!(
+            "<?xml version=\"1.0\"?>\n<rss version=\"2.0\" xmlns:psc=\"http://podlove.org/simple-chapters\">\n  <channel>\n{other}\n{target}\n  </channel>\n</rss>",
+            other = other_item,
+            target = target_item,
         )
     }
 
@@ -29823,7 +29850,7 @@ mod podlove_chapter_tests {
     fn parse_podlove(feed: &str, episode_url: &str) -> Option<serde_json::Value> {
         let lines: Vec<&str> = feed.lines().collect();
         let mut in_item = false;
-        let mut found_episode = false;
+        let mut item_enclosure_url = String::new();
         let mut in_psc_chapters = false;
         let mut chapters: Vec<serde_json::Value> = Vec::new();
 
@@ -29832,20 +29859,25 @@ mod podlove_chapter_tests {
 
             if trimmed.starts_with("<item>") || trimmed.starts_with("<item ") {
                 in_item = true;
-                found_episode = false;
+                item_enclosure_url.clear();
                 in_psc_chapters = false;
                 chapters.clear();
             } else if trimmed.starts_with("</item>") {
-                if found_episode {
+                if item_enclosure_url == episode_url {
                     break;
                 }
                 in_item = false;
-                found_episode = false;
+                item_enclosure_url.clear();
                 in_psc_chapters = false;
                 chapters.clear();
-            } else if in_item && trimmed.contains("<enclosure") && trimmed.contains(&format!("url=\"{}\"", episode_url)) {
-                found_episode = true;
-            } else if in_item && found_episode {
+            } else if in_item && trimmed.contains("<enclosure") {
+                if let Some(start) = trimmed.find("url=\"") {
+                    let rest = &trimmed[start + 5..];
+                    if let Some(end) = rest.find('"') {
+                        item_enclosure_url = rest[..end].to_string();
+                    }
+                }
+            } else if in_item {
                 if !in_psc_chapters
                     && !trimmed.starts_with("</")
                     && (trimmed.contains("psc:chapters") || trimmed.contains(":chapters"))
@@ -29891,31 +29923,39 @@ mod podlove_chapter_tests {
         if chapters.is_empty() { None } else { Some(serde_json::Value::Array(chapters)) }
     }
 
-    #[test]
-    fn podlove_selects_correct_item() {
-        let feed = make_feed("https://cdn.example/ep2.mp3", "https://cdn.example/ep1.mp3");
-        let result = parse_podlove(&feed, "https://cdn.example/ep2.mp3").unwrap();
+    fn assert_three_chapters(result: Option<serde_json::Value>) {
+        let result = result.unwrap();
         let arr = result.as_array().unwrap();
         assert_eq!(arr.len(), 3);
-        // First chapter
         assert_eq!(arr[0]["startTime"], 0);
         assert_eq!(arr[0]["title"], "Intro");
         assert!(arr[0]["url"].is_null());
         assert!(arr[0]["img"].is_null());
-        // Second chapter with href and image
         assert_eq!(arr[1]["startTime"], 187); // 3*60+7
         assert_eq!(arr[1]["title"], "Main Topic");
         assert_eq!(arr[1]["url"], "https://example.org/");
         assert_eq!(arr[1]["img"], "https://example.org/art.jpg");
-        // Third chapter
         assert_eq!(arr[2]["startTime"], 3600);
         assert_eq!(arr[2]["title"], "Outro");
     }
 
     #[test]
+    fn podlove_chapters_after_enclosure() {
+        // Standard order: enclosure comes before psc:chapters
+        let feed = make_feed("https://cdn.example/ep2.mp3", "https://cdn.example/ep1.mp3", false);
+        assert_three_chapters(parse_podlove(&feed, "https://cdn.example/ep2.mp3"));
+    }
+
+    #[test]
+    fn podlove_chapters_before_enclosure() {
+        // Podigee-style: psc:chapters comes before <enclosure> in the item
+        let feed = make_feed("https://cdn.example/ep2.mp3", "https://cdn.example/ep1.mp3", true);
+        assert_three_chapters(parse_podlove(&feed, "https://cdn.example/ep2.mp3"));
+    }
+
+    #[test]
     fn podlove_ignores_other_items_chapters() {
-        let feed = make_feed("https://cdn.example/ep2.mp3", "https://cdn.example/ep1.mp3");
-        // Requesting the other episode: should get the single decoy chapter, not the 3 target ones
+        let feed = make_feed("https://cdn.example/ep2.mp3", "https://cdn.example/ep1.mp3", true);
         let result = parse_podlove(&feed, "https://cdn.example/ep1.mp3").unwrap();
         let arr = result.as_array().unwrap();
         assert_eq!(arr.len(), 1);
@@ -29928,8 +29968,8 @@ mod podlove_chapter_tests {
 <rss version="2.0" xmlns:psc="http://podlove.org/simple-chapters">
   <channel>
     <item>
-      <enclosure url="https://cdn.example/ep.mp3" type="audio/mpeg" length="1"/>
       <psc:chapters/>
+      <enclosure url="https://cdn.example/ep.mp3" type="audio/mpeg" length="1"/>
     </item>
   </channel>
 </rss>"#;
@@ -29938,8 +29978,39 @@ mod podlove_chapter_tests {
 
     #[test]
     fn podlove_no_match_returns_none() {
-        let feed = make_feed("https://cdn.example/ep2.mp3", "https://cdn.example/ep1.mp3");
+        let feed = make_feed("https://cdn.example/ep2.mp3", "https://cdn.example/ep1.mp3", true);
         assert!(parse_podlove(&feed, "https://cdn.example/ep-not-in-feed.mp3").is_none());
+    }
+
+    #[test]
+    fn podlove_podigee_style_feed() {
+        // Mirrors the structure of podcastd45a61.podigee.io — chapters before enclosure,
+        // HH:MM:SS timestamps, image attributes, no href.
+        let feed = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:psc="http://podlove.org/simple-chapters" version="2.0">
+  <channel>
+    <item>
+      <title>Test Episode</title>
+      <psc:chapters version="1.2">
+        <psc:chapter title="EINLEITUNG" start="00:00:00" image="https://img.example/intro.jpg"/>
+        <psc:chapter title="HAUPTTEIL" start="00:03:01" image="https://img.example/main.jpg"/>
+        <psc:chapter title="SCHLUSS" start="01:15:55" image="https://img.example/end.jpg"/>
+      </psc:chapters>
+      <enclosure url="https://audio.example/ep.mp3" type="audio/mpeg" length="12345"/>
+    </item>
+  </channel>
+</rss>"#;
+        let result = parse_podlove(feed, "https://audio.example/ep.mp3").unwrap();
+        let arr = result.as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0]["startTime"], 0);
+        assert_eq!(arr[0]["title"], "EINLEITUNG");
+        assert_eq!(arr[0]["img"], "https://img.example/intro.jpg");
+        assert!(arr[0]["url"].is_null());
+        assert_eq!(arr[1]["startTime"], 181); // 3*60+1
+        assert_eq!(arr[1]["title"], "HAUPTTEIL");
+        assert_eq!(arr[2]["startTime"], 4555); // 1*3600+15*60+55
+        assert_eq!(arr[2]["title"], "SCHLUSS");
     }
 }
 
