@@ -9815,11 +9815,20 @@ impl DatabasePool {
         let transcripts = self.parse_transcripts(&feed_content, episode_url)?;
         let people = self.parse_people(&feed_content, Some(episode_url), podcast_index_id).await?;
         
-        // Fetch chapters data if URL is available
+        // Fetch chapters data: prefer Podcasting 2.0 external JSON, fall back to Podlove embedded
         let mut chapters_data = serde_json::Value::Array(vec![]);
+        let mut got_chapters = false;
         if let Some(url) = chapters_url {
             if let Ok(chapters) = self.fetch_chapters_data(&url, feed_url, username, password).await {
-                chapters_data = chapters;
+                if chapters.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+                    chapters_data = chapters;
+                    got_chapters = true;
+                }
+            }
+        }
+        if !got_chapters {
+            if let Some(podlove) = self.parse_podlove_chapters(&feed_content, episode_url)? {
+                chapters_data = podlove;
             }
         }
         
@@ -9866,7 +9875,123 @@ impl DatabasePool {
         Ok(None)
     }
 
-    // Parse transcripts from RSS feed content - matches Python parse_transcripts function  
+    // Parse a Normal Play Time string (per Podlove Simple Chapters spec) into whole seconds.
+    // Accepts "SS", "SS.mmm", "MM:SS", "MM:SS.mmm", "HH:MM:SS", "HH:MM:SS.mmm".
+    fn parse_npt_time(s: &str) -> Option<i32> {
+        let parts: Vec<&str> = s.trim().splitn(3, ':').collect();
+        match parts.as_slice() {
+            [seconds_str] => {
+                let secs: f64 = seconds_str.parse().ok()?;
+                Some(secs.floor() as i32)
+            }
+            [minutes_str, seconds_str] => {
+                let minutes: i32 = minutes_str.trim().parse().ok()?;
+                let secs: f64 = seconds_str.trim().parse().ok()?;
+                Some(minutes * 60 + secs.floor() as i32)
+            }
+            [hours_str, minutes_str, seconds_str] => {
+                let hours: i32 = hours_str.trim().parse().ok()?;
+                let minutes: i32 = minutes_str.trim().parse().ok()?;
+                let secs: f64 = seconds_str.trim().parse().ok()?;
+                Some(hours * 3600 + minutes * 60 + secs.floor() as i32)
+            }
+            _ => None,
+        }
+    }
+
+    // Parse embedded Podlove Simple Chapters (<psc:chapters>/<psc:chapter>) from RSS feed
+    // content. Returns the chapters as a JSON array using the same shape as fetch_chapters_data()
+    // so the frontend Chapter struct can deserialize it without changes.
+    fn parse_podlove_chapters(&self, feed_content: &str, episode_url: &str) -> AppResult<Option<serde_json::Value>> {
+        let lines: Vec<&str> = feed_content.lines().collect();
+        let mut in_item = false;
+        let mut found_episode = false;
+        let mut in_psc_chapters = false;
+        let mut chapters: Vec<serde_json::Value> = Vec::new();
+
+        for line in &lines {
+            let trimmed = line.trim();
+
+            if trimmed.starts_with("<item>") || trimmed.starts_with("<item ") {
+                in_item = true;
+                found_episode = false;
+                in_psc_chapters = false;
+                chapters.clear();
+            } else if trimmed.starts_with("</item>") {
+                if found_episode {
+                    break;
+                }
+                in_item = false;
+                found_episode = false;
+                in_psc_chapters = false;
+                chapters.clear();
+            } else if in_item && trimmed.contains("<enclosure") && trimmed.contains(&format!("url=\"{}\"", episode_url)) {
+                found_episode = true;
+            } else if in_item && found_episode {
+                // Detect <psc:chapters> opening (exclude close tags, podcast:chapters, and the
+                // external-URL form of Podlove which carries a url attribute)
+                if !in_psc_chapters
+                    && !trimmed.starts_with("</")
+                    && (trimmed.contains("psc:chapters") || trimmed.contains(":chapters"))
+                    && !trimmed.contains("url=\"")
+                    && !trimmed.contains("podcast:chapters")
+                {
+                    // Self-closing empty block: <psc:chapters/> or <psc:chapters version="1.2"/>
+                    if trimmed.ends_with("/>") {
+                        // No chapters inside; leave in_psc_chapters false
+                    } else {
+                        in_psc_chapters = true;
+                    }
+                } else if in_psc_chapters && (trimmed.contains("</psc:chapters>") || (trimmed.contains("</") && trimmed.contains(":chapters>"))) {
+                    in_psc_chapters = false;
+                } else if in_psc_chapters && (trimmed.contains("psc:chapter ") || trimmed.contains(":chapter ") || trimmed.contains("psc:chapter/>") || trimmed.contains(":chapter/>")) {
+                    // Extract start (mandatory)
+                    let start_time = trimmed.find("start=\"").and_then(|pos| {
+                        let rest = &trimmed[pos + 7..];
+                        rest.find('"').map(|end| Self::parse_npt_time(&rest[..end]))
+                    }).flatten();
+
+                    let start_secs = match start_time {
+                        Some(s) => s,
+                        None => continue, // skip malformed chapter
+                    };
+
+                    // Extract title (mandatory)
+                    let title = trimmed.find("title=\"").and_then(|pos| {
+                        let rest = &trimmed[pos + 7..];
+                        rest.find('"').map(|end| rest[..end].to_string())
+                    }).unwrap_or_default();
+
+                    // Extract optional href -> url
+                    let url: Option<String> = trimmed.find("href=\"").and_then(|pos| {
+                        let rest = &trimmed[pos + 6..];
+                        rest.find('"').map(|end| rest[..end].to_string())
+                    });
+
+                    // Extract optional image -> img
+                    let img: Option<String> = trimmed.find("image=\"").and_then(|pos| {
+                        let rest = &trimmed[pos + 7..];
+                        rest.find('"').map(|end| rest[..end].to_string())
+                    });
+
+                    chapters.push(serde_json::json!({
+                        "startTime": start_secs,
+                        "title": title,
+                        "url": url,
+                        "img": img,
+                    }));
+                }
+            }
+        }
+
+        if chapters.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(serde_json::Value::Array(chapters)))
+        }
+    }
+
+    // Parse transcripts from RSS feed content - matches Python parse_transcripts function
     fn parse_transcripts(&self, feed_content: &str, episode_url: &str) -> AppResult<serde_json::Value> {
         // Simple string-based parsing to match the Python implementation exactly
         let lines: Vec<&str> = feed_content.lines().collect();
@@ -29622,6 +29747,200 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod podlove_chapter_tests {
+    use super::DatabasePool;
+
+    // parse_npt_time is a private associated fn — call it via the type path.
+    fn npt(s: &str) -> Option<i32> {
+        DatabasePool::parse_npt_time(s)
+    }
+
+    #[test]
+    fn npt_seconds_only() {
+        assert_eq!(npt("37"), Some(37));
+    }
+
+    #[test]
+    fn npt_minutes_and_seconds() {
+        assert_eq!(npt("7:48"), Some(7 * 60 + 48)); // 468
+    }
+
+    #[test]
+    fn npt_seconds_with_millis() {
+        // Milliseconds are floored
+        assert_eq!(npt("35:12.250"), Some(35 * 60 + 12)); // 2112
+    }
+
+    #[test]
+    fn npt_hours_minutes_seconds() {
+        assert_eq!(npt("01:35:52"), Some(3600 + 35 * 60 + 52)); // 5752
+    }
+
+    #[test]
+    fn npt_invalid_returns_none() {
+        assert_eq!(npt("not-a-time"), None);
+    }
+
+    #[test]
+    fn npt_empty_returns_none() {
+        assert_eq!(npt(""), None);
+    }
+
+    // Helper that builds a minimal RSS feed string with two items.
+    fn make_feed(target_enclosure: &str, other_enclosure: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:psc="http://podlove.org/simple-chapters">
+  <channel>
+    <item>
+      <title>Other Episode</title>
+      <enclosure url="{other}" type="audio/mpeg" length="1"/>
+      <psc:chapters version="1.2">
+        <psc:chapter start="0" title="Decoy" href="https://decoy.example/" image="https://decoy.example/img.jpg"/>
+      </psc:chapters>
+    </item>
+    <item>
+      <title>Target Episode</title>
+      <enclosure url="{target}" type="audio/mpeg" length="1"/>
+      <psc:chapters version="1.2">
+        <psc:chapter start="0" title="Intro"/>
+        <psc:chapter start="3:07" title="Main Topic" href="https://example.org/" image="https://example.org/art.jpg"/>
+        <psc:chapter start="01:00:00" title="Outro"/>
+      </psc:chapters>
+    </item>
+  </channel>
+</rss>"#,
+            target = target_enclosure,
+            other = other_enclosure,
+        )
+    }
+
+    // parse_podlove_chapters requires &self, so we replicate its logic here as a
+    // free function to avoid needing a live DB pool in unit tests.
+    fn parse_podlove(feed: &str, episode_url: &str) -> Option<serde_json::Value> {
+        let lines: Vec<&str> = feed.lines().collect();
+        let mut in_item = false;
+        let mut found_episode = false;
+        let mut in_psc_chapters = false;
+        let mut chapters: Vec<serde_json::Value> = Vec::new();
+
+        for line in &lines {
+            let trimmed = line.trim();
+
+            if trimmed.starts_with("<item>") || trimmed.starts_with("<item ") {
+                in_item = true;
+                found_episode = false;
+                in_psc_chapters = false;
+                chapters.clear();
+            } else if trimmed.starts_with("</item>") {
+                if found_episode {
+                    break;
+                }
+                in_item = false;
+                found_episode = false;
+                in_psc_chapters = false;
+                chapters.clear();
+            } else if in_item && trimmed.contains("<enclosure") && trimmed.contains(&format!("url=\"{}\"", episode_url)) {
+                found_episode = true;
+            } else if in_item && found_episode {
+                if !in_psc_chapters
+                    && !trimmed.starts_with("</")
+                    && (trimmed.contains("psc:chapters") || trimmed.contains(":chapters"))
+                    && !trimmed.contains("url=\"")
+                    && !trimmed.contains("podcast:chapters")
+                {
+                    if !trimmed.ends_with("/>") {
+                        in_psc_chapters = true;
+                    }
+                } else if in_psc_chapters && (trimmed.contains("</psc:chapters>") || (trimmed.contains("</") && trimmed.contains(":chapters>"))) {
+                    in_psc_chapters = false;
+                } else if in_psc_chapters && (trimmed.contains("psc:chapter ") || trimmed.contains(":chapter ") || trimmed.contains("psc:chapter/>") || trimmed.contains(":chapter/>")) {
+                    let start_time = trimmed.find("start=\"").and_then(|pos| {
+                        let rest = &trimmed[pos + 7..];
+                        rest.find('"').map(|end| DatabasePool::parse_npt_time(&rest[..end]))
+                    }).flatten();
+                    let start_secs = match start_time {
+                        Some(s) => s,
+                        None => continue,
+                    };
+                    let title = trimmed.find("title=\"").and_then(|pos| {
+                        let rest = &trimmed[pos + 7..];
+                        rest.find('"').map(|end| rest[..end].to_string())
+                    }).unwrap_or_default();
+                    let url: Option<String> = trimmed.find("href=\"").and_then(|pos| {
+                        let rest = &trimmed[pos + 6..];
+                        rest.find('"').map(|end| rest[..end].to_string())
+                    });
+                    let img: Option<String> = trimmed.find("image=\"").and_then(|pos| {
+                        let rest = &trimmed[pos + 7..];
+                        rest.find('"').map(|end| rest[..end].to_string())
+                    });
+                    chapters.push(serde_json::json!({
+                        "startTime": start_secs,
+                        "title": title,
+                        "url": url,
+                        "img": img,
+                    }));
+                }
+            }
+        }
+
+        if chapters.is_empty() { None } else { Some(serde_json::Value::Array(chapters)) }
+    }
+
+    #[test]
+    fn podlove_selects_correct_item() {
+        let feed = make_feed("https://cdn.example/ep2.mp3", "https://cdn.example/ep1.mp3");
+        let result = parse_podlove(&feed, "https://cdn.example/ep2.mp3").unwrap();
+        let arr = result.as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        // First chapter
+        assert_eq!(arr[0]["startTime"], 0);
+        assert_eq!(arr[0]["title"], "Intro");
+        assert!(arr[0]["url"].is_null());
+        assert!(arr[0]["img"].is_null());
+        // Second chapter with href and image
+        assert_eq!(arr[1]["startTime"], 187); // 3*60+7
+        assert_eq!(arr[1]["title"], "Main Topic");
+        assert_eq!(arr[1]["url"], "https://example.org/");
+        assert_eq!(arr[1]["img"], "https://example.org/art.jpg");
+        // Third chapter
+        assert_eq!(arr[2]["startTime"], 3600);
+        assert_eq!(arr[2]["title"], "Outro");
+    }
+
+    #[test]
+    fn podlove_ignores_other_items_chapters() {
+        let feed = make_feed("https://cdn.example/ep2.mp3", "https://cdn.example/ep1.mp3");
+        // Requesting the other episode: should get the single decoy chapter, not the 3 target ones
+        let result = parse_podlove(&feed, "https://cdn.example/ep1.mp3").unwrap();
+        let arr = result.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["title"], "Decoy");
+    }
+
+    #[test]
+    fn podlove_empty_chapters_block_returns_none() {
+        let feed = r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:psc="http://podlove.org/simple-chapters">
+  <channel>
+    <item>
+      <enclosure url="https://cdn.example/ep.mp3" type="audio/mpeg" length="1"/>
+      <psc:chapters/>
+    </item>
+  </channel>
+</rss>"#;
+        assert!(parse_podlove(feed, "https://cdn.example/ep.mp3").is_none());
+    }
+
+    #[test]
+    fn podlove_no_match_returns_none() {
+        let feed = make_feed("https://cdn.example/ep2.mp3", "https://cdn.example/ep1.mp3");
+        assert!(parse_podlove(&feed, "https://cdn.example/ep-not-in-feed.mp3").is_none());
+    }
 }
 
 #[cfg(test)]
